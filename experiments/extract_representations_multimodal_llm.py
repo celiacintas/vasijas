@@ -134,6 +134,12 @@ def find_projector(model):
     return None
 
 
+def print_named_parameters(model, model_name):
+    print(f"  Named parameters for {model_name}:")
+    for name, param in model.named_parameters():
+        print(f"    {name}: {tuple(param.shape)} {param.dtype}")
+
+
 def get_module_name(module, prefix="model"):
     """Build a dotted name from module class hierarchy."""
     parts = [prefix]
@@ -579,6 +585,7 @@ def main():
 
         print(f"  Model ID: {model_id}")
         print(f"  Parameters: {model.num_parameters() / 1e9:.2f}B")
+        print_named_parameters(model, name)
 
         try:
             representations = extractor(
