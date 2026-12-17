@@ -158,6 +158,62 @@ def get_module_name(module, prefix="model"):
     return ".".join(reversed(parts))
 
 
+def _find_module_name(model, target):
+    """Return the dotted name of `target` within `model` via named_modules()."""
+    for name, module in model.named_modules():
+        if module is target:
+            return name
+    return None
+
+
+def find_vision_layers(model, vision):
+    """Locate the vision transformer blocks via PyTorch's named_modules().
+
+    Returns (block_name, blocks). The transformer stack is the longest
+    nn.ModuleList found beneath the vision module, so this works for the
+    different naming conventions used by each model (blocks, encoder.layers...).
+    """
+    vision_name = _find_module_name(model, vision)
+    if vision_name is None:
+        return None, None
+
+    candidates = []
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.ModuleList) or len(module) == 0:
+            continue
+        if not (name == vision_name or name.startswith(f"{vision_name}.")):
+            continue
+        blocks = list(module)
+        if all(isinstance(block, torch.nn.Module) for block in blocks):
+            candidates.append((name, blocks))
+
+    if not candidates:
+        return None, None
+    return max(candidates, key=lambda item: len(item[1]))
+
+
+def register_vision_layer_hooks(hook_mgr, model, vision, step=3):
+    """Register hooks on every `step`-th vision transformer layer."""
+    block_name, layers = find_vision_layers(model, vision)
+    layer_keys = []
+    if layers is not None:
+        for idx in range(0, len(layers), step):
+            key = f"layer_{idx}"
+            hook_mgr.register(key, layers[idx])
+            layer_keys.append(key)
+    return layer_keys, block_name, len(layers) if layers else 0
+
+
+def build_reps_entry(hook_mgr, culture, layer_keys):
+    """Collect hook outputs for one image into a representation entry."""
+    entry = {"culture": culture}
+    for key in ("vision_encoder", "projector", *layer_keys):
+        output = hook_mgr.outputs.get(key)
+        if output is not None:
+            entry[key] = extract_hook_tensor(output).cpu()
+    return entry
+
+
 class HookManager:
     """Register forward hooks and capture outputs from named modules."""
 
@@ -200,7 +256,9 @@ def extract_hook_tensor(hook_output):
 # ---------------------------------------------------------------------------
 
 
-def extract_representations_llava(model, processor, images, device, model_name):
+def extract_representations_llava(
+    model, processor, images, device, model_name, layer_step=3
+):
     vision = find_vision_module(model)
     projector = find_projector(model)
     if vision is None:
@@ -215,6 +273,13 @@ def extract_representations_llava(model, processor, images, device, model_name):
     hook_mgr = HookManager()
     hook_mgr.register("vision_encoder", vision)
     hook_mgr.register("projector", projector)
+    layer_keys, block_name, n_layers = register_vision_layer_hooks(
+        hook_mgr, model, vision, layer_step
+    )
+    print(
+        f"  Vision blocks: {block_name} ({n_layers} layers); "
+        f"every {layer_step} -> {layer_keys}"
+    )
 
     rng = random.Random(42)
     reps = {}
@@ -239,18 +304,16 @@ def extract_representations_llava(model, processor, images, device, model_name):
         with torch.no_grad():
             model(**inputs)
 
-        reps[img_info["filename"]] = {
-            "culture": img_info["culture"],
-            "vision_encoder": extract_hook_tensor(
-                hook_mgr.outputs.get("vision_encoder")
-            ).cpu(),
-            "projector": extract_hook_tensor(hook_mgr.outputs.get("projector")).cpu(),
-        }
+        reps[img_info["filename"]] = build_reps_entry(
+            hook_mgr, img_info["culture"], layer_keys
+        )
     hook_mgr.remove()
     return reps
 
 
-def extract_representations_qwen25vl(model, processor, images, device, model_name):
+def extract_representations_qwen25vl(
+    model, processor, images, device, model_name, layer_step=3
+):
     vision = find_vision_module(model)
     projector = find_projector(model)
     if vision is None:
@@ -277,6 +340,13 @@ def extract_representations_qwen25vl(model, processor, images, device, model_nam
     hook_mgr = HookManager()
     hook_mgr.register("vision_encoder", vision_enc)
     hook_mgr.register("projector", projector)
+    layer_keys, block_name, n_layers = register_vision_layer_hooks(
+        hook_mgr, model, vision, layer_step
+    )
+    print(
+        f"  Vision blocks: {block_name} ({n_layers} layers); "
+        f"every {layer_step} -> {layer_keys}"
+    )
 
     rng = random.Random(42)
     reps = {}
@@ -305,18 +375,16 @@ def extract_representations_qwen25vl(model, processor, images, device, model_nam
         with torch.no_grad():
             model(**inputs)
 
-        reps[img_info["filename"]] = {
-            "culture": img_info["culture"],
-            "vision_encoder": extract_hook_tensor(
-                hook_mgr.outputs.get("vision_encoder")
-            ).cpu(),
-            "projector": extract_hook_tensor(hook_mgr.outputs.get("projector")).cpu(),
-        }
+        reps[img_info["filename"]] = build_reps_entry(
+            hook_mgr, img_info["culture"], layer_keys
+        )
     hook_mgr.remove()
     return reps
 
 
-def extract_representations_gemma3(model, processor, images, device, model_name):
+def extract_representations_gemma3(
+    model, processor, images, device, model_name, layer_step=3
+):
     vision = find_vision_module(model)
     projector = find_projector(model)
     if vision is None:
@@ -331,6 +399,13 @@ def extract_representations_gemma3(model, processor, images, device, model_name)
     hook_mgr = HookManager()
     hook_mgr.register("vision_encoder", vision)
     hook_mgr.register("projector", projector)
+    layer_keys, block_name, n_layers = register_vision_layer_hooks(
+        hook_mgr, model, vision, layer_step
+    )
+    print(
+        f"  Vision blocks: {block_name} ({n_layers} layers); "
+        f"every {layer_step} -> {layer_keys}"
+    )
 
     rng = random.Random(42)
     reps = {}
@@ -357,18 +432,16 @@ def extract_representations_gemma3(model, processor, images, device, model_name)
         with torch.no_grad():
             model(**inputs)
 
-        reps[img_info["filename"]] = {
-            "culture": img_info["culture"],
-            "vision_encoder": extract_hook_tensor(
-                hook_mgr.outputs.get("vision_encoder")
-            ).cpu(),
-            "projector": extract_hook_tensor(hook_mgr.outputs.get("projector")).cpu(),
-        }
+        reps[img_info["filename"]] = build_reps_entry(
+            hook_mgr, img_info["culture"], layer_keys
+        )
     hook_mgr.remove()
     return reps
 
 
-def extract_representations_janus(model, processor, images, device, model_name):
+def extract_representations_janus(
+    model, processor, images, device, model_name, layer_step=3
+):
     vision = find_vision_module(model)
     projector = find_projector(model)
     if vision is None:
@@ -383,6 +456,13 @@ def extract_representations_janus(model, processor, images, device, model_name):
     hook_mgr = HookManager()
     hook_mgr.register("vision_encoder", vision)
     hook_mgr.register("projector", projector)
+    layer_keys, block_name, n_layers = register_vision_layer_hooks(
+        hook_mgr, model, vision, layer_step
+    )
+    print(
+        f"  Vision blocks: {block_name} ({n_layers} layers); "
+        f"every {layer_step} -> {layer_keys}"
+    )
 
     # tokenizer = processor.tokenizer
     rng = random.Random(42)
@@ -406,13 +486,9 @@ def extract_representations_janus(model, processor, images, device, model_name):
         with torch.no_grad():
             model.prepare_inputs_embeds(**prepare_inputs)
 
-        reps[img_info["filename"]] = {
-            "culture": img_info["culture"],
-            "vision_encoder": extract_hook_tensor(
-                hook_mgr.outputs.get("vision_encoder")
-            ).cpu(),
-            "projector": extract_hook_tensor(hook_mgr.outputs.get("projector")).cpu(),
-        }
+        reps[img_info["filename"]] = build_reps_entry(
+            hook_mgr, img_info["culture"], layer_keys
+        )
     hook_mgr.remove()
     return reps
 
@@ -525,6 +601,12 @@ def main():
         default=None,
         help="Subset of model names to process (default: all active loaders)",
     )
+    parser.add_argument(
+        "--layer-step",
+        type=int,
+        default=3,
+        help="Step between vision transformer layers to extract (default: 3)",
+    )
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -589,7 +671,12 @@ def main():
 
         try:
             representations = extractor(
-                model, processor, all_images, current_device, name
+                model,
+                processor,
+                all_images,
+                current_device,
+                name,
+                layer_step=args.layer_step,
             )
 
             out_path = args.output_dir / name / "representations.pkl"
@@ -608,11 +695,19 @@ def main():
                 proj_shape = (
                     sample["projector"].shape if "projector" in sample else "N/A"
                 )
+                layer_keys = sorted(
+                    (k for k in sample if k.startswith("layer_")),
+                    key=lambda k: int(k.split("_")[1]),
+                )
             else:
                 vision_shape = proj_shape = "N/A"
+                layer_keys = []
             print(f"  Saved {n_images} representations to {out_path}")
             print(f"  Vision encoder shape: {vision_shape}")
             print(f"  Projector shape:       {proj_shape}")
+            print(
+                f"  Vision layers ({len(layer_keys)}): {', '.join(layer_keys) or 'N/A'}"
+            )
 
         except Exception as e:
             print(f"  Failed to extract representations for {name}: {e}")
