@@ -104,7 +104,7 @@ def compute_cluster_metrics(X, labels):
             intra_mean = float(pdist(pts, metric="euclidean").mean())
         else:
             intra_mean = 0.0
-        # inter-cluster: meidan distance from this cluster's centroid to others
+        # inter-cluster: mean distance from this cluster's centroid to others
         other_centroids = np.array([centroids[o] for o in unique_labels if o != lab])
         inter_mean = float(cdist(centroids[lab][None, :], other_centroids).mean())
         per_cluster.append(
@@ -136,6 +136,75 @@ def compute_cluster_metrics(X, labels):
         "n_samples": len(X),
     }
     return per_cluster, pairwise, summary
+
+
+def bootstrap_cluster_metrics(X, labels, n_bootstrap=1000, random_state=0):
+    """Bootstrap cluster metrics by resampling representations within each culture.
+
+    Returns a dict with mean/std for silhouette, davies_bouldin, and mean
+    intra/inter-cluster Euclidean distances across bootstrap samples.
+    """
+    rng = np.random.default_rng(random_state)
+    labels = np.asarray(labels)
+    unique_labels = sorted(set(labels))
+    label_indices = {lab: np.where(labels == lab)[0] for lab in unique_labels}
+
+    keys = [
+        "silhouette_score",
+        "davies_bouldin_score",
+        "intra_cluster_mean_euclidean",
+        "inter_cluster_mean_euclidean",
+    ]
+    samples = {k: [] for k in keys}
+
+    for _ in range(n_bootstrap):
+        boot_idx = []
+        boot_labels = []
+        for lab in unique_labels:
+            idx = label_indices[lab]
+            sampled = rng.choice(idx, size=len(idx), replace=True)
+            boot_idx.append(sampled)
+            boot_labels.extend([lab] * len(sampled))
+        boot_idx = np.concatenate(boot_idx)
+        Xb = X[boot_idx]
+        yb = boot_labels
+
+        # skip degenerate resamples (should not happen with stratified resampling)
+        if len(set(yb)) < 2:
+            continue
+        try:
+            sil = float(silhouette_score(Xb, yb))
+            db = float(davies_bouldin_score(Xb, yb))
+        except ValueError:
+            continue
+
+        # intra/inter means across cultures
+        intra_vals = []
+        inter_vals = []
+        centroids = {}
+        for lab in unique_labels:
+            pts = Xb[np.array([i for i, lbl in enumerate(yb) if lbl == lab])]
+            centroids[lab] = pts.mean(axis=0)
+            if len(pts) > 1:
+                intra_vals.append(float(pdist(pts, metric="euclidean").mean()))
+            else:
+                intra_vals.append(0.0)
+        for lab in unique_labels:
+            others = np.array([centroids[o] for o in unique_labels if o != lab])
+            inter_vals.append(float(cdist(centroids[lab][None, :], others).mean()))
+
+        samples["silhouette_score"].append(sil)
+        samples["davies_bouldin_score"].append(db)
+        samples["intra_cluster_mean_euclidean"].append(float(np.mean(intra_vals)))
+        samples["inter_cluster_mean_euclidean"].append(float(np.mean(inter_vals)))
+
+    out = {}
+    for k in keys:
+        vals = np.array(samples[k], dtype=float)
+        out[f"{k}_mean"] = float(vals.mean())
+        out[f"{k}_std"] = float(vals.std(ddof=1)) if len(vals) > 1 else 0.0
+    out["n_bootstrap"] = int(len(samples[keys[0]]))
+    return out
 
 
 def build_layers_dict(data, components=("vision_encoder", "projector")):
@@ -360,6 +429,18 @@ def main():
         default=4,
         help="Number of PCA components for PairGrid (default: 4)",
     )
+    parser.add_argument(
+        "--bootstrap",
+        type=int,
+        default=1000,
+        help="Number of bootstrap resamples for cluster metric uncertainty (default: 1000)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Random seed for bootstrapping (default: 0)",
+    )
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -409,10 +490,17 @@ def main():
             )
             metrics["intra_cluster_mean_euclidean"] = intra_mean
             metrics["inter_cluster_mean_euclidean"] = inter_mean
+
+            boot = bootstrap_cluster_metrics(
+                X, cultures, n_bootstrap=args.bootstrap, random_state=args.seed
+            )
+            metrics.update(boot)
             print(
-                f"  Silhouette: {metrics['silhouette_score']:.4f}  "
-                f"Davies-Bouldin: {metrics['davies_bouldin_score']:.4f}  "
-                f"Intra: {intra_mean:.4f}  Inter: {inter_mean:.4f}"
+                f"  Silhouette: {metrics['silhouette_score_mean']:.4f} ± {metrics['silhouette_score_std']:.4f}  "
+                f"Davies-Bouldin: {metrics['davies_bouldin_score_mean']:.4f} ± {metrics['davies_bouldin_score_std']:.4f}  "
+                f"Intra: {metrics['intra_cluster_mean_euclidean_mean']:.4f} ± {metrics['intra_cluster_mean_euclidean_std']:.4f}  "
+                f"Inter: {metrics['inter_cluster_mean_euclidean_mean']:.4f} ± {metrics['inter_cluster_mean_euclidean_std']:.4f}"
+                f"  (n_bootstrap={metrics['n_bootstrap']})"
             )
             for row in per_cluster:
                 print(
@@ -559,32 +647,45 @@ def main():
         path.write_text("\n".join(tex), encoding="utf-8")
         print(f"  LaTeX table → {path}")
 
+    def _fmt_pm(row, key, decimals=3):
+        mean_k = f"{key}_mean"
+        std_k = f"{key}_std"
+        if mean_k in row and std_k in row:
+            return f"{row[mean_k]:.{decimals}f} $\\pm$ {row[std_k]:.{decimals}f}"
+        return f"{row[key]:.{decimals}f}"
+
     def _write_cluster_metrics_tex(path, rows):
         if not rows:
             return
+        has_boot = any("silhouette_score_mean" in r for r in rows)
         tex = [
             r"\begin{table}[t]",
             r"\centering",
             r"\small",
             r"\begin{tabular}{llcccc}",
             r"\toprule",
-            r"Model & Component & Silhouette & Davies-Bouldin & Intra & Inter \\",
+            r"Model & Component & Silhouette $\uparrow$ & Davies-Bouldin $\downarrow$ & Intra $\downarrow$ & Inter $\uparrow$ \\",
             r"\midrule",
         ]
         for i, r in enumerate(rows):
             tex.append(
                 f"{_tex_escape(r['model'])} & {_tex_escape(r['component'])} "
-                f"& {r['silhouette_score']:.3f} "
-                f"& {r['davies_bouldin_score']:.3f} "
-                f"& {r['intra_cluster_mean_euclidean']:.3f} "
-                f"& {r['inter_cluster_mean_euclidean']:.3f} \\\\"
+                f"& {_fmt_pm(r, 'silhouette_score')} "
+                f"& {_fmt_pm(r, 'davies_bouldin_score')} "
+                f"& {_fmt_pm(r, 'intra_cluster_mean_euclidean')} "
+                f"& {_fmt_pm(r, 'inter_cluster_mean_euclidean')} \\\\"
             )
             if i < len(rows) - 1 and rows[i + 1]["model"] != r["model"]:
                 tex.append(r"\midrule")
+        caption = "Cluster metrics across culture classes (mean $\\pm$ std"
+        if has_boot:
+            n_boot = rows[0].get("n_bootstrap", "N")
+            caption += f", {n_boot} bootstrap resamples stratified by culture"
+        caption += ")."
         tex += [
             r"\bottomrule",
             r"\end{tabular}",
-            r"\caption{Cluster metrics averaged across culture classes (Silhouette, Davies-Bouldin, mean intra/inter-cluster Euclidean distance).}",
+            f"\\caption{{{caption}}}",
             r"\label{tab:cluster-metrics}",
             r"\end{table}",
         ]

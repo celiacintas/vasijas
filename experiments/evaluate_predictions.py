@@ -10,6 +10,17 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
+plt.rcParams.update(
+    {
+        "font.size": 13,
+        "axes.titlesize": 16,
+        "axes.labelsize": 14,
+        "xtick.labelsize": 12,
+        "ytick.labelsize": 12,
+        "legend.fontsize": 13,
+    }
+)
+
 parser = argparse.ArgumentParser(description="Evaluate model predictions from CSV")
 parser.add_argument(
     "csv",
@@ -288,7 +299,6 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
 
     per_class_accs = {m: plot_data[m]["per_class_acc"] for m in models}
     per_class_precs = {m: plot_data[m]["per_class_prec"] for m in models}
-    model_responses = {m: plot_data[m]["response_counts"] for m in models}
     per_model_incorrect = {m: plot_data[m]["incorrect_by_gt"] for m in models}
     model_top_labels = {m: plot_data[m]["top_labels"] for m in models}
 
@@ -368,7 +378,7 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
                         str(val),
                         ha="center",
                         va="center",
-                        fontsize=8,
+                        fontsize=15,
                         color="white",
                         fontweight="bold",
                     )
@@ -379,45 +389,95 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
     ax_inc.set_xlabel("Incorrect count")
     ax_inc.set_title("Incorrect responses by model")
     if not no_legend:
-        ax_inc.legend(loc="lower right", fontsize=6)
+        ax_inc.legend(loc="lower right", fontsize=11)
     fig_inc_stacked.tight_layout()
     fig_inc_stacked.savefig(
         f"output/evaluation_incorrect_stacked{suffix}.png", dpi=150, bbox_inches="tight"
     )
     print(f"Incorrect stacked → evaluation_incorrect_stacked{suffix}.png")
 
-    # ── Top responses per model ──
-    top_n = len(CLASSES)
-    fig_top = plt.figure(figsize=(10, len(models) * (top_n * 0.22 + 0.3) + 1))
-    ax_top = fig_top.add_subplot(111)
-    cmap = plt.get_cmap("tab10")
-    model_colors = [cmap(i) for i in range(len(models))]
-    y_offset = 0
-    max_count = 0
-    for i, model in enumerate(models):
-        sorted_resp = sorted(model_responses[model].items(), key=lambda x: -x[1])[
-            :top_n
-        ]
-        for j, (resp, count) in enumerate(sorted_resp):
-            ax_top.barh(y_offset + j * 0.22, count, height=0.2, color=model_colors[i])
-            ax_top.text(
-                count + 0.5,
-                y_offset + j * 0.22,
-                fmt_label(resp),
-                va="center",
-                fontsize=7,
-            )
-            max_count = max(max_count, count)
-        y_offset += top_n * 0.22 + 0.3
-    ax_top.set_xlim(0, max(max_count * 1.35, 10))
-    model_centers = [
-        top_n * 0.22 / 2 + i * (top_n * 0.22 + 0.3) for i in range(len(models))
+    # ── Top responses per model (by prompt type) ──
+    sources = [
+        ("Free-form prompts", "output/evaluation_results_free_prompt.csv"),
+        ("Option-based prompts", "output/evaluation_results_option_list_prompt.csv"),
     ]
-    ax_top.set_yticks(model_centers)
-    ax_top.set_yticklabels(models)
-    ax_top.set_xlabel("Count")
-    ax_top.set_title("Top responses per model")
+    source_plot_data = []
+    for label, path in sources:
+        try:
+            with open(path, newline="", encoding="utf-8") as f:
+                s_rows = filter_rows(list(csv.DictReader(f)))
+            s_classes = sorted({r["groundtruth"] for r in s_rows} - EXCLUDED_CULTURES)
+            source_plot_data.append((label, compute_plot_data(s_rows, s_classes)))
+        except FileNotFoundError:
+            print(f"Skipping top-responses source {path} (not found)")
+    if not source_plot_data:
+        source_plot_data = [("Top responses", plot_data)]
+
+    all_models = sorted({m for _, sd in source_plot_data for m in sd})
+    top_n = max(len(CLASSES), 1)
+    fig_top, axes_top = plt.subplots(
+        len(source_plot_data),
+        1,
+        figsize=(
+            max(10, len(all_models) * 2.2),
+            6.5 * len(source_plot_data) + (20 / 150),
+        ),
+        squeeze=False,
+    )
+    model_colors = {m: COLORS[i % len(COLORS)] for i, m in enumerate(all_models)}
+    for ax_i, (label, sd) in enumerate(source_plot_data):
+        ax_top = axes_top[ax_i][0]
+        x_base = np.arange(len(all_models))
+        bar_w = 0.8 / top_n
+        max_count = 0
+        max_label_len = 0
+        is_free = "free" in label.lower()
+        no_hatch_responses = {"andean", "predynastic-egyptian"}
+        for mi, model in enumerate(all_models):
+            responses = sd.get(model, {}).get("response_counts", {})
+            sorted_resp = sorted(responses.items(), key=lambda x: -x[1])[:top_n]
+            for j, (resp, count) in enumerate(sorted_resp):
+                x = x_base[mi] + (j - (len(sorted_resp) - 1) / 2) * bar_w
+                hatch = (
+                    "//"
+                    if (is_free and resp.lower().strip() not in no_hatch_responses)
+                    else None
+                )
+                ax_top.bar(
+                    x,
+                    count,
+                    width=bar_w * 0.9,
+                    color=model_colors[model],
+                    alpha=0.85 - j * 0.1,
+                    hatch=hatch,
+                    edgecolor="white",
+                    linewidth=0.3,
+                )
+                name = fmt_label(resp)
+                max_label_len = max(max_label_len, len(name))
+                ax_top.annotate(
+                    name,
+                    (x, count),
+                    xytext=(0, 2),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=12,
+                    rotation=90,
+                    clip_on=False,
+                    annotation_clip=False,
+                )
+                max_count = max(max_count, count)
+        ax_top.set_xticks(x_base)
+        ax_top.set_xticklabels(all_models, rotation=15)
+        ax_top.set_ylabel("Count")
+        ax_top.set_title(f"Top responses per model — {label}", pad=8)
+        headroom = 1.0 + 0.028 * max_label_len
+        ax_top.set_ylim(0, max(max_count * headroom, 10))
+        ax_top.margins(y=0)
+
     fig_top.tight_layout()
+    fig_top.subplots_adjust(top=0.94, hspace=0.35)
     fig_top.savefig(
         f"output/evaluation_top_responses{suffix}.png", dpi=150, bbox_inches="tight"
     )
@@ -459,6 +519,7 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
                 n = sd[m]["n"]
                 errs.append(1.96 * (val * (1 - val) / n) ** 0.5 if n > 0 else 0.0)
         offset = (i - (len(source_accs) - 1) / 2) * width
+        hatch = "//" if "free" in label.lower() else None
         bars = ax_acc.bar(
             x + offset,
             vals,
@@ -467,6 +528,9 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
             capsize=4,
             label=label,
             color=source_colors[i % len(source_colors)],
+            hatch=hatch,
+            edgecolor="white",
+            linewidth=0.3,
         )
         for bar, val, err in zip(bars, vals, errs):
             if val > 0:
@@ -478,7 +542,7 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
                     f"{val:.0%}",
                     ha="center",
                     va="bottom",
-                    fontsize=8,
+                    fontsize=15,
                 )
     ax_acc.set_ylim(0, max(1.05, max_h + 0.08))
     ax_acc.set_ylabel("Accuracy")
@@ -498,7 +562,7 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
     n_cols = 2
     n_rows = (n_models + n_cols - 1) // n_cols
     fig_inc, axes_inc = plt.subplots(
-        n_rows, n_cols, figsize=(14, 5 * n_rows), squeeze=False
+        n_rows, n_cols, figsize=(18, 5 * n_rows), squeeze=False
     )
     for mi, model in enumerate(models):
         ax = axes_inc[mi // n_cols][mi % n_cols]
@@ -528,7 +592,7 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
                     str(cnt),
                     ha="center",
                     va="center",
-                    fontsize=7,
+                    fontsize=14,
                     color="white",
                     fontweight="bold",
                 )
@@ -537,10 +601,10 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
             for j, (resp, cnt) in enumerate(entries[:3]):
                 ax.text(
                     cumul[gi] + 0.3,
-                    gi - 0.14 + j * 0.16,
+                    gi - 0.24 + j * 0.24,
                     f"{cnt}x {fmt_label(resp)}",
                     va="top",
-                    fontsize=5.5,
+                    fontsize=13,
                     color=class_colors[gt],
                 )
         ax.set_yticks(y_pos)
@@ -554,7 +618,7 @@ def generate_plots(plot_data, classes, suffix, no_legend=False):
         axes_inc[mi // n_cols][mi % n_cols].set_visible(False)
 
     fig_inc.suptitle(
-        "Top incorrect response labels per ground truth class", fontsize=14
+        "Top incorrect response labels per ground truth class", fontsize=17
     )
     fig_inc.tight_layout()
     fig_inc.savefig(
